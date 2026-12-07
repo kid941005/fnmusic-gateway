@@ -4,7 +4,7 @@
 [![ghcr](https://img.shields.io/badge/ghcr.io-fnmusic--gateway-blue)](https://github.com/kid941005/fnmusic-gateway/pkgs/container/fnmusic-gateway)
 [![release](https://img.shields.io/github/v/release/kid941005/fnmusic-gateway)](https://github.com/kid941005/fnmusic-gateway/releases)
 
-> 当前版本 **2.13.18**（2026-11-27） · [CHANGELOG](CHANGELOG.md)
+> 当前版本 **2.13.19**（2026-12-07） · [CHANGELOG](CHANGELOG.md)
 
 飞牛音乐优先、内置在线音源兜底的播放网关。一个镜像、一个进程、一个端口，WebUI 与设置页同端口；音源与飞牛账号都在网页里配，不用改环境变量：
 
@@ -28,7 +28,7 @@
 - **内置在线音源**：musicdl 直接内置在网关镜像里，按平台并行搜索、解析直链、播放与下载，不再依赖独立音源容器。
 - **安全外网**：只发布一个 8766；公网反代只转发 `/play/`、`/lyrics/` 与 `/playlist/`，管理面与 WebUI 不暴露。
 - **多种接入**：16 个 MCP 工具、REST 插件、MCP 接入点（wss）桥接三种方式任选。
-- **音质可选**：`standard / high / exhigh / lossless` 四档，设置页可分别选择「在线试听音质」与「下载音质」（均为下拉）；设备始终拿 MP3，下载按下载音质落盘（默认 lossless 保留原始文件）。首页搜索结果会显示当前下载音质，下载完成后提示实际音质与文件大小。
+- **音质可选**：`standard / high / exhigh / lossless` 四档，设置页可分别选择「在线试听音质」与「下载音质」（均为下拉）；设备始终拿 MP3，下载按下载音质落盘（默认 lossless 保留原始文件）。首页搜索结果会显示当前下载音质，下载完成后提示实际音质与文件大小。已存在的低品质文件会在下次下载/边播边存时自动升级覆盖；已有同档或更高品质则直接复用，不重复下载。
 - **下载与自动补齐**：在线歌曲可在播放时同步落盘（`GW_TEE_SAVE`），也可显式 `music_download`；同一首在线歌曲第 2 次播放会自动后台下载到本地曲库，下载完成后自动触发飞牛扫库。
 - **界面主题**：WebUI 提供「跟随系统 / 浅色 / 深色」三种主题，默认跟随系统；选择保存在浏览器 localStorage，首页、设置页与登录页保持一致。
 - **模块解耦**：`gwlib/` 拆出 errors / quality / theme / storage / sources / playback / config / settings_page / mcp_tools / mcp_server，新增音源或音质策略不改播放层与 MCP 层。
@@ -53,6 +53,7 @@
 | `gwlib/errors.py` | 统一错误码与 HTTP 状态映射 | `GatewayError` / `as_payload` |
 | `gwlib/quality.py` | 音质档位与转码参数 | `normalize_quality` / `get_profile` |
 | `gwlib/storage.py` | MP3 转码缓存 + 本地下载目录落盘 | `MediaCache.ensure` / `LibraryStore.save_from_provider` |
+| `gwlib/metadata.py` | 下载落盘后写 ID3v2.3 / ffmpeg 容器标签；旧库按文件名补标签 | `write_metadata` / `repair_directory` |
 | `gwlib/config.py` | 网页设置持久化（`/data/config.json`，0600 原子写） | `ConfigStore.update/section` |
 | `gwlib/settings_page.py` | `/settings` 网关设置页（纯静态 HTML） | `SETTINGS_HTML` |
 | `gwlib/theme.py` | WebUI 主题变量、切换脚本与控件 | `THEME_STYLE` / `THEME_SCRIPT` / `THEME_CONTROL` |
@@ -210,6 +211,8 @@ docker compose up -d
 | `GW_DOWNLOAD_QUALITY` | `lossless` | 下载音质：`music_download`、收藏下载、自动补齐、边播边存使用；`lossless` 保留原始文件 |
 | `GW_TEE_SAVE` | 1 | 在线歌曲播放时是否边播边存到 `GW_DOWNLOAD_DIR`；0=关闭 |
 | `GW_LIBRARY_MAX_BYTES` | 0 | 本地下载目录容量上限（字节，0=不限）；超出后下载报错 |
+
+下载与边播边存在落盘前会检查同 guid 已有文件的实际音质：低于本次下载档位时重新下载并覆盖，同档或更高时直接复用；文件内记录实际音质与请求档位，旧文件无标签时用 ffprobe 识别，避免源始终只给低品质时每次播放重复下载。
 
 ### 歌词（设备屏显）
 
@@ -510,7 +513,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "<把 sig 改一位的 url>"
 
 ~~~bash
 python -m py_compile app.py
-python tests/test_gateway.py -v   # 242 个用例：签名/直链/Range/MCP/REST/参数校验/缓存/歌词/搜索排序与别名/在线音源设置/网易云 Cookie/扫码登录/飞牛设置持久化与测试连接/自签证书开关/登录页/流式落盘/guid 播放/快速搜索/歌单与收藏连续播放/随机播放与多歌单匹配/按歌手与专辑播放/provider 生命周期/缓存保护/容量预检/签名绑定音质/chunked（含 413 超限），全离线（mock）
+python tests/test_gateway.py -v   # 253 个用例：签名/直链/Range/MCP/REST/参数校验/缓存/歌词/搜索排序与别名/在线音源设置/网易云 Cookie/扫码登录/飞牛设置持久化与测试连接/自签证书开关/登录页/流式落盘/guid 播放/快速搜索/歌单与收藏连续播放/随机播放与多歌单匹配/按歌手与专辑播放/provider 生命周期/缓存保护/容量预检/签名绑定音质/chunked（含 413 超限），全离线（mock）
 python tests/bridge_selftest.py   # 桥接器：假接入点跑 initialize/tools/list/ping/tools/call
 ~~~
 
@@ -534,7 +537,7 @@ python tests/bridge_selftest.py   # 桥接器：假接入点跑 initialize/tools
 | 多音源兜底（mock 网关 + 假 musicdl 上游） | `/api/search?q=七里香` → `ext:musicdl:s7`；`/api/play` → source/preview=true/duration=4.0；直链 200 |
 | 2.0 音质 `high`（mock） | `/api/play?query=晴天&quality=high` → `bitrate=192k`，直链 `q=high`，ffprobe `bit_rate=192000` |
 | 2.0 下载与存储（mock） | `POST /api/download` 落盘成功；`GET /api/storage` 返回 cache/library 用量 |
-| `tests/test_gateway.py`（242 用例，含官方 MCPServer 2.3、管理令牌、登录页、飞牛设置页与内置在线音源、网易云 Cookie、扫码登录、provider 生命周期与缓存保护） | 全绿：签名/过期/篡改、Range 206、MCP initialize+16 工具+call_tool、参数校验、转码不留残片、歌词、搜索别名与排序、在线音源设置/探活、飞牛配置读写/测试连接/登出、自签证书开关、登录页/退出/开放重定向防护、音质档位与缓存分键、新 REST |
+| `tests/test_gateway.py`（253 用例，含官方 MCPServer 2.3、管理令牌、登录页、飞牛设置页与内置在线音源、网易云 Cookie、扫码登录、provider 生命周期与缓存保护、下载元数据写入、低品质覆盖升级） | 全绿：签名/过期/篡改、Range 206、MCP initialize+16 工具+call_tool、参数校验、转码不留残片、歌词、搜索别名与排序、在线音源设置/探活、飞牛配置读写/测试连接/登出、自签证书开关、登录页/退出/开放重定向防护、音质档位与缓存分键、新 REST |
 
 内置 musicdl 平台与真实飞牛音乐仍需在 NAS 同网段按上面的「直链自测」验收一次（平台可用性取决于上游风控与网络；飞牛可在网页「设置」里点测试连接确认）。
 
@@ -554,11 +557,12 @@ python tests/bridge_selftest.py   # 桥接器：假接入点跑 initialize/tools
 ~~~
 app.py                    网关主体（HTTP/MCP 路由 + 依赖装配）
 fnmusic_client.py         飞牛音乐 REST 客户端（token 缓存、直链取流）
-gwlib/                    分层模块：errors/quality/storage/sources/playback/config/settings_page/mcp_tools/mcp_server
+gwlib/                    分层模块：errors/quality/storage/metadata/sources/playback/config/settings_page/mcp_tools/mcp_server
 bridge/mcp_pipe_http.py   小智 MCP 接入点桥接器
 examples/                 MCP 配置片段与 xiaozhi 插件
 docs/refactor-2.0.md      2.0 改造方案（问题清单/架构/MCP/缓存/部署/验收/回滚）
 docs/acceptance-2.0.md    2.0 分级落地验收报告（P0→P2 逐项自测）
-tests/                    test_gateway.py（242 用例）、bridge_selftest.py
+scripts/                  repair_library_metadata.py（旧曲库补标签）等运维脚本
+tests/                    test_gateway.py（253 用例）、bridge_selftest.py
 docker-compose.yml        单端口：网关 + 可选桥接器（只发布 8766）
 ~~~

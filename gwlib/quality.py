@@ -17,6 +17,20 @@ PROFILES = {
                  "download_original": True},
 }
 
+# 下载/落盘时的音质排序：数字越大越高。unknown 仅表示旧文件无法识别，
+# 比较时按最低档处理，避免无标签旧文件被误当成高音质。
+QUALITY_ORDER = {"unknown": 0, "standard": 1, "high": 2, "exhigh": 3, "lossless": 4}
+
+
+def quality_rank(value):
+    """返回音质档位序号；未知值返回 0。"""
+    return QUALITY_ORDER.get(str(value or "").strip().lower(), 0)
+
+
+def is_quality_name(value):
+    return str(value or "").strip().lower() in QUALITY_ORDER
+
+
 ALIASES = {
     "": DEFAULT_QUALITY, "default": DEFAULT_QUALITY, "auto": DEFAULT_QUALITY,
     "standard": "standard", "normal": "standard", "128": "standard", "128k": "standard",

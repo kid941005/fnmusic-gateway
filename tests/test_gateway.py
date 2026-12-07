@@ -36,6 +36,8 @@ import app  # noqa: E402
 import fnmusic_client  # noqa: E402
 import gwlib.sources as gw_sources  # noqa: E402
 import gwlib.storage as gw_storage  # noqa: E402
+import gwlib.metadata as gw_metadata  # noqa: E402
+import gwlib.quality as gw_quality  # noqa: E402
 import gwlib.resume as gwlib_resume  # noqa: E402
 import gwlib.config as gw_config  # noqa: E402
 try:
@@ -2664,7 +2666,9 @@ class TestLibraryStoreDownloadOnly(unittest.TestCase):
             fp, size = self.store.save_from_provider(
                 P(), {"guid": "ext:x:q", "title": "t", "artist": "a"}, quality="high")
         self.assertTrue(fp.endswith(".mp3"))
-        self.assertEqual(size, 67)
+        self.assertGreater(size, 67)
+        self.assertEqual(os.path.getsize(fp), size)
+        self.assertEqual(gw_metadata.read_id3_tags(fp).get("title"), "t")
         self.assertIn("-b:a", seen[0])
         self.assertIn("192k", seen[0])
 
@@ -2674,10 +2678,89 @@ class TestLibraryStoreDownloadOnly(unittest.TestCase):
         p1, _ = self.store.save_bytes(t1, "audio/mpeg", b"ID3" + b"A" * 64)
         p2, _ = self.store.save_bytes(t2, "audio/mpeg", b"ID3" + b"B" * 64)
         self.assertNotEqual(p1, p2)
+        self.assertEqual(os.path.basename(p1), "晴天 - 周杰伦.mp3")
+        self.assertEqual(os.path.basename(p2), "晴天 - 周杰伦 (2).mp3")
         with open(p1, "rb") as fh:
             self.assertTrue(fh.read().endswith(b"A" * 64))
         p1b, _ = self.store.save_bytes(t1, "audio/mpeg", b"ID3" + b"C" * 64)
         self.assertEqual(p1, p1b)
+
+
+class TestMetadataWriter(unittest.TestCase):
+    """下载落盘后写入标题/歌手/专辑/封面，修复旧文件元数据混乱。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="gw-meta-", dir=DATA)
+        self.store = gw_storage.LibraryStore(lambda: self.dir, app.LOG, max_bytes=0)
+
+    def _mp3(self, name):
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as fh:
+            fh.write(b"\xff\xfb\x90\x00" + b"\x00" * 400)
+        return path
+
+    def test_save_bytes_writes_id3_tags(self):
+        track = {"guid": "ext:musicdl:abc", "title": "星晴",
+                 "artist": "周杰伦", "album": "叶惠美"}
+        fp, size = self.store.save_bytes(track, "audio/mpeg", b"\xff\xfb\x90\x00" + b"\x00" * 400)
+        self.assertEqual(os.path.basename(fp), "星晴 - 周杰伦.mp3")
+        tags = gw_metadata.read_id3_tags(fp)
+        self.assertEqual(tags.get("title"), "星晴")
+        self.assertEqual(tags.get("artist"), "周杰伦")
+        self.assertEqual(tags.get("album"), "叶惠美")
+        self.assertEqual(tags.get("TXXX:fnmusic_guid"), "ext:musicdl:abc")
+        self.assertGreater(size, 400)
+        self.assertEqual(os.path.getsize(fp), size)
+
+    def test_repeated_save_does_not_duplicate_id3_header(self):
+        track = {"guid": "ext:musicdl:abc", "title": "星晴", "artist": "周杰伦"}
+        fp, _ = self.store.save_bytes(track, "audio/mpeg", b"\xff\xfb\x90\x00" + b"\x00" * 200)
+        fp2, _ = self.store.save_bytes(track, "audio/mpeg", b"\xff\xfb\x90\x00" + b"\x00" * 200)
+        self.assertEqual(fp, fp2)
+        with open(fp, "rb") as fh:
+            self.assertEqual(fh.read(3), b"ID3")
+            self.assertNotEqual(fh.read(3), b"ID3")
+
+    def test_infer_track_from_filename(self):
+        self.assertEqual(gw_metadata.infer_track_from_filename("星晴 - 周杰伦.mp3"),
+                         {"title": "星晴", "artist": "周杰伦"})
+        self.assertEqual(gw_metadata.infer_track_from_filename("素颜 - 许嵩, 何曼婷-1234abcd.mp3"),
+                         {"title": "素颜", "artist": "许嵩, 何曼婷"})
+
+    def test_strip_filename_hash(self):
+        path = self._mp3("晴天 - 周杰伦-1234abcd.mp3")
+        new_path = gw_metadata.strip_filename_hash(path)
+        self.assertEqual(os.path.basename(new_path), "晴天 - 周杰伦.mp3")
+        self.assertTrue(os.path.isfile(new_path))
+        self.assertFalse(os.path.exists(path))
+
+        self._mp3("素颜 - 许嵩.mp3")
+        dup = self._mp3("素颜 - 许嵩-abcdef12.mp3")
+        moved = gw_metadata.strip_filename_hash(dup)
+        self.assertEqual(os.path.basename(moved), "素颜 - 许嵩 (2).mp3")
+
+    def test_repair_file_fills_missing_tags(self):
+        path = self._mp3("素颜 - 许嵩, 何曼婷-1234abcd.mp3")
+        self.assertTrue(gw_metadata.repair_file(path))
+        tags = gw_metadata.read_id3_tags(path)
+        self.assertEqual(tags.get("title"), "素颜")
+        self.assertEqual(tags.get("artist"), "许嵩, 何曼婷")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                         "需要 ffmpeg/ffprobe")
+    def test_ffmpeg_writes_non_mp3_tags(self):
+        import wave
+        path = os.path.join(self.dir, "wav - 测试歌手.wav")
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            wf.writeframes(b"\x00\x00" * 800)
+        self.assertTrue(gw_metadata.write_metadata(
+            path, {"title": "测试音频", "artist": "测试歌手"}))
+        tags = gw_metadata.read_metadata(path)
+        self.assertEqual(tags.get("title"), "测试音频")
+        self.assertEqual(tags.get("artist"), "测试歌手")
 
 
 class TestLibraryScanAfterDownload(unittest.TestCase):
@@ -2710,7 +2793,8 @@ class TestLibraryScanAfterDownload(unittest.TestCase):
             self.assertIsNotNone(job)
             job.join(3.0)
         self.assertTrue(done.is_set())
-        run.assert_called_once()
+        scan_calls = [c for c in run.call_args_list if c.args and c.args[0] == "echo scan"]
+        self.assertEqual(len(scan_calls), 1)
 
     def test_scan_url_posts_when_configured(self):
         from unittest import mock
@@ -2871,7 +2955,7 @@ class TestRelease201(unittest.TestCase):
 
     def test_single_version_constant(self):
         import gwlib
-        self.assertEqual(app.VERSION, "2.13.18")
+        self.assertEqual(app.VERSION, "2.13.19")
         self.assertEqual(gw_sources.VERSION, app.VERSION)
         self.assertEqual(gwlib.__version__, app.VERSION)
 
@@ -2923,9 +3007,10 @@ class TestRelease201(unittest.TestCase):
         d = tempfile.mkdtemp(prefix="gw-lib-stream-", dir=DATA)
         lib = gw_storage.LibraryStore(lambda: d)
         fp, size = lib.save_from_provider(StreamProv(), {"guid": "ext:x:1", "title": "t", "artist": "a"})
-        self.assertEqual(size, 300)
+        self.assertGreater(size, 300)
         self.assertTrue(fp.endswith(".mp3"))
-        self.assertEqual(os.path.getsize(fp), 300)
+        self.assertEqual(os.path.getsize(fp), size)
+        self.assertEqual(gw_metadata.read_id3_tags(fp).get("artist"), "a")
 
 class TestPrefetchNext(Base):
     """连续播放/切歌时后台预取下一首，降低二次起播等待。"""
@@ -3277,6 +3362,88 @@ class TestHardeningRegression(unittest.TestCase):
                 raise AssertionError("不应重复下载")
 
         self.assertFalse(lib.save_async(P(), track, "standard"))
+
+    def test_has_track_quality_aware(self):
+        directory = tempfile.mkdtemp(prefix="gw-lib-quality-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        lib = gw_storage.LibraryStore(lambda: directory)
+        track = {"guid": "ext:test:quality", "title": "晴天", "artist": "周杰伦"}
+        low = dict(track, quality="standard")
+        fp, _ = lib.save_bytes(low, "audio/mpeg", b"\xff\xfb" + b"0" * 100)
+        self.assertTrue(lib.has_track(track, "standard"))
+        self.assertFalse(lib.has_track(track, "lossless"))
+
+        # 记录“已按无损请求过”后，即使源实际只给低品质，也不应每次播放都重复下载。
+        lib.save_bytes(dict(track, quality="standard", quality_req="lossless"),
+                       "audio/mpeg", b"\xff\xfb" + b"1" * 100)
+        self.assertTrue(lib.has_track(track, "lossless"))
+        self.assertEqual(fp, lib.target_path(track, ".mp3"))
+
+    def test_save_from_provider_replaces_low_quality(self):
+        directory = tempfile.mkdtemp(prefix="gw-lib-upgrade-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        lib = gw_storage.LibraryStore(lambda: directory)
+        track = {"guid": "ext:test:upgrade", "title": "晴天", "artist": "周杰伦"}
+        old_fp, _ = lib.save_bytes(dict(track, quality="standard"),
+                                   "audio/mpeg", b"\xff\xfb" + b"0" * 100)
+        with open(old_fp, "rb") as fh:
+            old_bytes = fh.read()
+
+        class P:
+            def stream_to_path(self, guid, path, quality=None):
+                with open(path, "wb") as fh:
+                    fh.write(b"\xff\xfb" + b"2" * 200)
+                return "audio/mpeg", 202
+
+        new_fp, size = lib.save_from_provider(P(), track, "lossless")
+        self.assertEqual(old_fp, new_fp)
+        self.assertGreater(size, 200)
+        with open(new_fp, "rb") as fh:
+            self.assertNotEqual(old_bytes, fh.read())
+        self.assertEqual(gw_metadata.read_id3_tags(new_fp).get("TXXX:fnmusic_quality_req"),
+                         "lossless")
+
+    def test_save_from_provider_replaces_low_quality_other_extension(self):
+        directory = tempfile.mkdtemp(prefix="gw-lib-ext-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        lib = gw_storage.LibraryStore(lambda: directory)
+        track = {"guid": "ext:test:ext", "title": "晴天", "artist": "周杰伦"}
+        old_fp, _ = lib.save_bytes(dict(track, quality="standard"),
+                                   "audio/mpeg", b"\xff\xfb" + b"0" * 100)
+        self.assertTrue(old_fp.endswith(".mp3"))
+
+        class P:
+            def stream_to_path(self, guid, path, quality=None):
+                with open(path, "wb") as fh:
+                    fh.write(b"fLaC" + b"1" * 200)
+                return "audio/flac", 204
+
+        new_fp, size = lib.save_from_provider(P(), track, "lossless")
+        self.assertTrue(new_fp.endswith(".flac"))
+        self.assertGreater(size, 200)
+        self.assertFalse(os.path.exists(old_fp))
+
+    def test_save_from_provider_skips_downgrade(self):
+        directory = tempfile.mkdtemp(prefix="gw-lib-keep-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        lib = gw_storage.LibraryStore(lambda: directory)
+        track = {"guid": "ext:test:keep", "title": "晴天", "artist": "周杰伦"}
+        fp, _ = lib.save_bytes(dict(track, quality="lossless"),
+                               "audio/flac", b"fLaC" + b"0" * 100)
+
+        class P:
+            def stream_to_path(self, guid, path, quality=None):
+                raise AssertionError("已有无损文件时不应降级重下")
+
+        same, size = lib.save_from_provider(P(), track, "standard")
+        self.assertEqual(fp, same)
+        self.assertGreater(size, 0)
+
+    def test_quality_rank_order(self):
+        self.assertLess(gw_quality.quality_rank("standard"), gw_quality.quality_rank("high"))
+        self.assertLess(gw_quality.quality_rank("high"), gw_quality.quality_rank("exhigh"))
+        self.assertLess(gw_quality.quality_rank("exhigh"), gw_quality.quality_rank("lossless"))
+        self.assertEqual(gw_quality.quality_rank("bogus"), 0)
 
     def test_resume_store_ignores_malformed_records(self):
         path = os.path.join(tempfile.mkdtemp(prefix="gw-resume-"), "resume.json")

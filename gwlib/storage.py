@@ -14,8 +14,9 @@ import urllib.request
 import uuid
 import weakref
 
+from . import metadata as audio_metadata
 from .errors import BadRequest, StorageError
-from .quality import get_profile
+from .quality import get_profile, quality_rank
 
 LOG = logging.getLogger("fnmusic-gw.storage")
 
@@ -708,6 +709,17 @@ class LibraryStore:
     def enabled(self):
         return bool(str(self._dir_getter() or "").strip())
 
+    @staticmethod
+    def _file_guid(path, ext):
+        """读取落盘文件记录的 guid；旧文件没有记录时返回空串。"""
+        try:
+            tags = audio_metadata.read_metadata(path)
+        except Exception:
+            return ""
+        if str(ext).lower() == ".mp3":
+            return str(tags.get("TXXX:fnmusic_guid") or "")
+        return str(tags.get("fnmusic_guid") or "")
+
     def target_path(self, track, ext):
         directory = str(self._dir_getter() or "").strip()
         if not directory:
@@ -717,11 +729,51 @@ class LibraryStore:
         name = re.sub(r'[\\/:*?"<>|]+', "_", name).strip().lstrip(".") or "unknown"
         # Linux ext4/Btrfs 单文件名上限 255 字节；按 UTF-8 字节截断并预留后缀/扩展名空间。
         name = name.encode("utf-8")[:180].decode("utf-8", "ignore") or "unknown"
-        # 同名不同曲（不同 guid）不能互相覆盖：加稳定短哈希；同一 guid 重下仍覆盖同一文件。
         guid = str(track.get("guid") or "")
-        suffix = "-" + hashlib.sha1(guid.encode("utf-8")).hexdigest()[:8] if guid else ""
         os.makedirs(directory, exist_ok=True)
-        return os.path.join(directory, name + suffix + ext)
+        # 文件名保持“标题 - 歌手”；只有同名不同曲冲突时才追加 (2)、(3)。
+        # 同一 guid 重下仍复用同一路径；旧文件没有 guid 时按同一首处理，避免重复落盘。
+        for index in range(1, 1000):
+            suffix = "" if index == 1 else " (%d)" % index
+            candidate = os.path.join(directory, name + suffix + ext)
+            if not os.path.isfile(candidate):
+                return candidate
+            if not guid:
+                return candidate
+            existing = self._file_guid(candidate, ext)
+            if not existing or existing == guid:
+                return candidate
+        return os.path.join(directory, name + " (999)" + ext)
+
+    def _existing_path(self, track):
+        """返回该曲目已落盘的任意音频文件；没有则返回空串。"""
+        for ext in self.AUDIO_EXTS:
+            try:
+                fp = self.target_path(track, ext)
+            except Exception:
+                continue
+            try:
+                if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                    return fp
+            except OSError:
+                continue
+        return ""
+
+    def _drop_stale_copies(self, track, keep):
+        """升级后删掉同一曲目其他扩展名的旧文件，避免低品质副本反复触发升级。"""
+        keep_abs = os.path.abspath(keep)
+        for ext in self.AUDIO_EXTS:
+            try:
+                fp = self.target_path(track, ext)
+            except Exception:
+                continue
+            if os.path.abspath(fp) == keep_abs or not os.path.isfile(fp):
+                continue
+            try:
+                os.remove(fp)
+                self.log.info("library removed stale copy %s", fp)
+            except OSError:
+                pass
 
     @staticmethod
     def _ext_for(ctype):
@@ -772,6 +824,12 @@ class LibraryStore:
         if current + size > self.max_bytes:
             raise StorageError("本地曲库已达容量上限（%.0f MB）" % (self.max_bytes / 1048576.0))
 
+    def _write_local_metadata(self, fp, track):
+        try:
+            audio_metadata.write_metadata(fp, track)
+        except Exception as exc:
+            self.log.warning("write metadata failed for %s: %s", fp, exc)
+
     def save_bytes(self, track, ctype, raw):
         if not raw:
             raise BadRequest("在线音源返回空音频")
@@ -782,14 +840,24 @@ class LibraryStore:
             with open(tmp, "wb") as fh:
                 fh.write(raw)
             os.replace(tmp, fp)
+            meta_track = dict(track)
+            actual = audio_metadata.detect_quality(fp)
+            if actual:
+                meta_track["quality"] = actual
+            self._write_local_metadata(fp, meta_track)
+            self._drop_stale_copies(track, fp)
         except Exception:
             try:
                 os.remove(tmp)
             except OSError:
                 pass
             raise
+        try:
+            size = os.path.getsize(fp)
+        except OSError:
+            size = len(raw)
         self.trigger_scan()
-        return fp, len(raw)
+        return fp, size
 
     def _transcode_download(self, src, dst, profile):
         """把下载到的源文件转成目标音质 MP3（非无损档）；失败明确报错，不冒充高音质。"""
@@ -817,9 +885,26 @@ class LibraryStore:
         if not directory:
             raise BadRequest("保存到本地曲库需要先配置 GW_DOWNLOAD_DIR")
         os.makedirs(directory, exist_ok=True)
-        # 下载前先确认还有空间，避免边下边写把磁盘写满后才报错。
-        self._check_capacity(1)
         profile = get_profile(quality or "lossless")
+        quality_name = profile["name"]
+        track = dict(track)
+        # 已有更高或同档文件时不降级重下；用户要的是“低品质被高品质覆盖”。
+        existing = self._existing_path(track)
+        if existing:
+            try:
+                info = audio_metadata.read_quality(existing)
+            except Exception:
+                info = {}
+            current_name = info.get("quality") or audio_metadata.detect_quality(existing)
+            current = max(quality_rank(current_name),
+                          quality_rank(info.get("requested")))
+            if current >= quality_rank(quality_name):
+                self.log.info("library keep existing quality %s for %s (requested %s)",
+                              info.get("quality") or info.get("requested") or "unknown",
+                              track.get("guid"), quality_name)
+                return existing, os.path.getsize(existing)
+        # 确实要写新文件时才检查空间，避免库满时连“已有高音质可复用”也失败。
+        self._check_capacity(1)
         fd, tmp = tempfile.mkstemp(prefix=".fnmusic-", suffix=".part", dir=directory)
         os.close(fd)
         out_tmp = ""
@@ -843,6 +928,13 @@ class LibraryStore:
             fp = self.target_path(track, ext)
             os.replace(tmp, fp)
             tmp = ""
+            actual = audio_metadata.detect_quality(fp)
+            meta_track = dict(track)
+            if actual:
+                meta_track["quality"] = actual
+            meta_track["quality_req"] = quality_name
+            self._write_local_metadata(fp, meta_track)
+            self._drop_stale_copies(track, fp)
         finally:
             for leftover in (tmp, out_tmp):
                 if leftover:
@@ -850,6 +942,10 @@ class LibraryStore:
                         os.remove(leftover)
                     except OSError:
                         pass
+        try:
+            size = os.path.getsize(fp)
+        except OSError:
+            pass
         self.trigger_scan()
         return fp, size
 
@@ -859,8 +955,8 @@ class LibraryStore:
         guid = str(track.get("guid") or "")
         if not guid:
             return False
-        # 已经保存过同一 guid 的曲目就不再重复下载（边播边存/首播补存可能多次触发）。
-        if self.has_track(track):
+        # 已有不低于请求音质的文件才跳过；低品质文件允许后台重下覆盖。
+        if self.has_track(track, quality):
             return False
         with self._lock:
             if guid in self._jobs and self._jobs[guid].is_alive():
@@ -880,21 +976,26 @@ class LibraryStore:
             with self._lock:
                 self._jobs.pop(track.get("guid"), None)
 
-    def has_track(self, track):
-        """同一 guid 是否已有落盘文件（按目标文件名/扩展名检查，不读内容）。"""
+    def has_track(self, track, quality=None):
+        """同一 guid 是否已有落盘文件；指定 quality 时还要求不低于该档位。"""
         if not self.enabled():
             return False
-        for ext in self.AUDIO_EXTS:
-            try:
-                fp = self.target_path(track, ext)
-            except Exception:
-                continue
-            try:
-                if os.path.isfile(fp) and os.path.getsize(fp) > 0:
-                    return True
-            except OSError:
-                continue
-        return False
+        existing = self._existing_path(track)
+        if not existing:
+            return False
+        if quality is None:
+            return True
+        want = quality_rank(quality)
+        if want <= 0:
+            return True
+        try:
+            info = audio_metadata.read_quality(existing)
+        except Exception:
+            info = {}
+        actual_name = info.get("quality") or audio_metadata.detect_quality(existing)
+        actual = max(quality_rank(actual_name),
+                     quality_rank(info.get("requested")))
+        return actual >= want
 
     def scan_configured(self):
         try:
